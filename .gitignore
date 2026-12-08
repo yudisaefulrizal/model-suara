@@ -1,0 +1,16 @@
+# Virtual environment
+f5tts/.venv/
+.venv/
+venv/
+
+# Large model weights (>100MB GitHub limit)
+f5tts/f5_tts_indo_v2.pt
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+
+# Python & Jupyter cache
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
