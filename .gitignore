@@ -14,3 +14,7 @@ f5tts/f5_tts_indo_v2.pt
 __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
+
+# Large external/alternative datasets
+dataset/alternatif/
+model/last/

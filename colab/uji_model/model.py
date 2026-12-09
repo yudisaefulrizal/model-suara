@@ -1,7 +1,20 @@
 import math
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+class SepConv1d(nn.Module):
+    """Depthwise Separable Conv1d: depthwise k + pointwise 1x1."""
+
+    def __init__(self, d, k=3):
+        super().__init__()
+        self.dw = nn.Conv1d(d, d, k, padding=k // 2, groups=d)
+        self.pw = nn.Conv1d(d, d, 1)
+
+    def forward(self, x):
+        return self.pw(self.dw(x.transpose(1, 2))).transpose(1, 2)
 
 
 class ConvNeXtBlock(nn.Module):
@@ -27,14 +40,16 @@ def rotary(x, pos):
 
 
 class Block(nn.Module):
-    def __init__(self, d, heads, ff, ada=False, rope=False):
+    def __init__(self, d, heads, ff, ada=False, rope=False, sep_k=0):
         super().__init__()
         self.h, self.rope = heads, rope
-        self.n1, self.n2 = nn.LayerNorm(d, elementwise_affine=not ada), nn.LayerNorm(d, elementwise_affine=not ada)
+        self.n1 = nn.LayerNorm(d, elementwise_affine=not ada)
+        self.n2 = nn.LayerNorm(d, elementwise_affine=not ada)
         self.qkv = nn.Linear(d, 3 * d)
         self.o = nn.Linear(d, d)
         self.f1, self.f2 = nn.Linear(d, ff), nn.Linear(ff, d)
         self.ada = nn.Linear(d, 6 * d) if ada else None
+        self.sep = SepConv1d(d, sep_k) if sep_k > 0 else None
 
     def forward(self, x, mask=None, t=None):
         B, T, D = x.shape
@@ -44,6 +59,8 @@ class Block(nn.Module):
             s1 = b1 = s2 = b2 = 0
             g1 = g2 = 1
         h = self.n1(x) * (1 + s1) + b1
+        if self.sep is not None:
+            h = h + self.sep(h)
         q, k, v = self.qkv(h).view(B, T, 3, self.h, D // self.h).permute(2, 0, 3, 1, 4)
         if self.rope:
             pos = torch.arange(T, device=x.device)
@@ -76,14 +93,14 @@ class TextEncoder(nn.Module):
 class DurationPredictor(nn.Module):
     def __init__(self, d=256):
         super().__init__()
-        self.c1 = nn.Conv1d(d, d, 3, padding=1)
-        self.c2 = nn.Conv1d(d, d, 3, padding=1)
+        self.c1 = SepConv1d(d, k=3)
+        self.c2 = SepConv1d(d, k=3)
         self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d)
         self.out = nn.Linear(d, 1)
 
     def forward(self, x):
-        x = self.n1(F.relu(self.c1(x.transpose(1, 2)).transpose(1, 2)))
-        x = self.n2(F.relu(self.c2(x.transpose(1, 2)).transpose(1, 2)))
+        x = self.n1(F.relu(self.c1(x)))
+        x = self.n2(F.relu(self.c2(x)))
         return self.out(x).squeeze(-1)  # log(durasi dalam frame)
 
 
@@ -93,12 +110,45 @@ def length_regulate(h, dur):
     return nn.utils.rnn.pad_sequence(outs, batch_first=True)
 
 
+@torch.no_grad()
+def monotonic_alignment_search(log_p, txt_mask, mel_mask):
+    """MAS internal (VITS/Matcha-TTS): mencari jalur monoton optimal tanpa MFA eksternal."""
+    B, L_max, T_max = log_p.shape
+    attn = torch.zeros_like(log_p)
+    lp_np = log_p.cpu().numpy()
+    l_lens = txt_mask.sum(dim=1).cpu().tolist()
+    t_lens = mel_mask.sum(dim=1).cpu().tolist()
+
+    for b in range(B):
+        L, T = int(l_lens[b]), int(t_lens[b])
+        if L == 0 or T == 0:
+            continue
+        val = lp_np[b, :L, :T]
+        Q = np.full((L, T), -1e9, dtype=np.float32)
+        Q[0, 0] = val[0, 0]
+        for t in range(1, T):
+            Q[0, t] = Q[0, t - 1] + val[0, t]
+        for i in range(1, L):
+            for t in range(i, T):
+                Q[i, t] = max(Q[i, t - 1], Q[i - 1, t - 1]) + val[i, t]
+        idx = L - 1
+        path = np.zeros((L, T), dtype=np.float32)
+        for t in range(T - 1, -1, -1):
+            path[idx, t] = 1.0
+            if idx > 0 and t > 0 and Q[idx - 1, t - 1] >= Q[idx, t - 1]:
+                idx -= 1
+        attn[b, :L, :T] = torch.from_numpy(path).to(log_p.device)
+    return attn
+
+
 class FlowDecoder(nn.Module):
-    def __init__(self, n_mel=100, d_cond=256, d=384, layers=8, heads=6):
+    def __init__(self, n_mel=100, d_cond=256, d=320, layers=6, heads=4):
         super().__init__()
         self.tmlp = nn.Sequential(nn.Linear(256, d), nn.SiLU(), nn.Linear(d, d))
         self.inp = nn.Linear(n_mel + d_cond, d)
-        self.blocks = nn.ModuleList(Block(d, heads, 4 * d, ada=True, rope=True) for _ in range(layers))
+        self.blocks = nn.ModuleList(
+            Block(d, heads, 3 * d, ada=True, rope=True, sep_k=5) for _ in range(layers)
+        )
         self.nf = nn.LayerNorm(d)
         self.out = nn.Linear(d, n_mel)
 
@@ -120,18 +170,44 @@ class TTS(nn.Module):
         super().__init__()
         self.enc = TextEncoder(vocab, 256, n_spk)
         self.dur = DurationPredictor(256)
+        self.proj = nn.Linear(256, n_mel)  # hanya dipakai saat pelatihan untuk MAS
         self.dec = FlowDecoder(n_mel)
 
-    def loss(self, txt, spk, dur, mel, txt_mask, lam=1.0):
-        """dur: durasi target (B,L) frame bulat dari forced alignment; mel: (B,T,100) dengan T = jumlah durasi."""
+    def infer_params(self):
+        return sum(p.numel() for n, p in self.named_parameters() if not n.startswith("proj."))
+
+    def loss(self, txt, spk, mel, txt_mask, mel_mask=None, lam_dur=1.0, lam_align=0.5):
+        """Alignment-free training via internal MAS: tidak butuh durasi MFA eksternal."""
+        if mel_mask is None:
+            mel_mask = torch.ones(mel.shape[:2], dtype=torch.bool, device=mel.device)
         h = self.enc(txt, spk, txt_mask)
-        l_dur = F.mse_loss(self.dur(h)[txt_mask], torch.log(dur[txt_mask].float().clamp(min=1)))
+        mu = self.proj(h)  # (B, L, n_mel)
+
+        # Log-probabilitas negatif jarak L2 + prior diagonal ringan agar MAS cepat terkunci
+        diff = (mu.unsqueeze(2) - mel.unsqueeze(1)).pow(2).sum(-1)  # (B, L, T)
+        L_idx = torch.linspace(0, 1, txt.shape[1], device=mel.device)[None, :, None]
+        T_idx = torch.linspace(0, 1, mel.shape[1], device=mel.device)[None, None, :]
+        prior = -2.0 * (L_idx - T_idx).pow(2)
+        log_p = -0.5 * diff + prior
+
+        attn = monotonic_alignment_search(log_p, txt_mask, mel_mask)
+        dur = attn.sum(dim=-1).long()  # (B, L)
+
+        l_align = F.mse_loss(torch.bmm(attn.transpose(1, 2), mu)[mel_mask], mel[mel_mask])
+        l_dur = F.mse_loss(self.dur(h.detach())[txt_mask], torch.log(dur[txt_mask].float().clamp(min=1)))
+
         cond = length_regulate(h, dur)
+        if cond.shape[1] < mel.shape[1]:
+            cond = F.pad(cond, (0, 0, 0, mel.shape[1] - cond.shape[1]))
+        else:
+            cond = cond[:, :mel.shape[1]]
+
         t = torch.rand(mel.shape[0], device=mel.device)
         x0 = torch.randn_like(mel)
         xt = (1 - t[:, None, None]) * x0 + t[:, None, None] * mel
-        l_flow = F.mse_loss(self.dec(xt, t, cond), mel - x0)
-        return l_flow + lam * l_dur, l_flow, l_dur
+        l_flow = F.mse_loss(self.dec(xt, t, cond, mel_mask)[mel_mask], (mel - x0)[mel_mask])
+        total = l_flow + lam_dur * l_dur + lam_align * l_align
+        return total, l_flow, l_dur, l_align
 
     @torch.no_grad()
     def synth(self, txt, spk, steps=8):

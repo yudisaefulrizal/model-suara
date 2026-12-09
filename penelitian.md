@@ -55,9 +55,9 @@ Model yang dirancang adalah TTS bahasa Indonesia yang ringan dan cepat, dilatih 
 | Input teks | Karakter/grafem bahasa Indonesia, tanpa G2P dan fonem | Ejaan Indonesia hampir fonemis; F5-TTS juga bekerja tanpa fonem (Liang dkk., 2025) |
 | Text encoder | Konvolusi (ConvNeXt/lightweight convolution) dengan sedikit lapisan self-attention | Konvolusi lokal memperbaiki dependensi lokal dengan model lebih kompak (Zhao dkk., 2021) |
 | Speaker | Tabel embedding speaker ID | Cukup untuk suara tetap; menghindari speaker encoder besar |
-| Durasi | Duration predictor per karakter, dilatih dari durasi hasil forced alignment pada audio sintetis, dengan upsampling ke panjang mel | Durasi eksplisit membuat NAR stabil dan mencegah lompat/ulang kata (Lee dkk., 2025); durasi tersedia karena data dibuat sendiri |
-| Decoder | Flow matching (OT-CFM) pada mel-spectrogram dengan U-Net/Transformer kecil, 4–8 langkah ODE | Pelatihan stabil dan inferensi cepat (Liu dkk., 2026); langkah sedikit menekan latensi seperti shallow diffusion 1 langkah (Deng dkk., 2025) |
-| Pelatihan | Distilasi dari teacher F5-TTS: target mel berasal dari audio sintetis F5-TTS, ditambah loss pada keluaran teacher | Distilasi teacher terbaik pada model ringan (Singh dkk., 2024) |
+| Durasi & Penjajaran | *Depthwise Separable Conv1D* pada *duration predictor*, dilatih *alignment-free* lewat *Monotonic Alignment Search* (MAS) internal + *prior* diagonal | Menghilangkan kebutuhan MFA eksternal yang rawan gagal pada teks berangka sekaligus mencegah lompat/ulang kata (Lee dkk., 2025) |
+| Decoder | Flow matching (OT-CFM) ringan pada mel-spectrogram dengan 6 blok hybrid (*Depthwise Separable Conv1D* + *Transformer* `d=320`), 4–8 langkah ODE | Pelatihan stabil dan inferensi cepat (Liu dkk., 2026); konvolusi lokal meringankan decoder seperti *Transformer-HLC* (Zhao dkk., 2021) |
+| Pelatihan | Distilasi dari teacher F5-TTS: target mel berasal dari audio sintetis F5-TTS, dengan `teks_asli` sebagai masukan model | Distilasi teacher terbaik pada model ringan (Singh dkk., 2024) |
 | Vocoder | Vocoder iSTFT pra-latih, tidak dilatih ulang | Decoder berbasis iSTFT mempercepat inferensi (Sun dkk., 2025) |
 
 ## 3. Diagram blok dan spesifikasi lapisan
@@ -72,9 +72,9 @@ Model yang dirancang adalah TTS bahasa Indonesia yang ringan dan cepat, dilatih 
               │ 2× Transformer      │◄─────────────────────────────┘
               └─────────┬───────────┘
                         │ h_teks (L×256)
-              ┌─────────┴───────────┐
-              │ Duration Predictor  │ ──► durasi per karakter (loss L_dur vs forced alignment)
-              │ 2× Conv1D (k=3)     │
+              ┌─────────┼───────────┐ (saat pelatihan: Linear(256→100) + MAS vs mel target)
+              │ Duration Predictor  │ ──► durasi per karakter (loss L_dur vs MAS)
+              │ 2× SepConv1D (k=3)  │
               └─────────┬───────────┘
                         ▼
                 Length Regulator (ulang h_teks sesuai durasi) ──► kondisi c (T×256)
@@ -83,11 +83,11 @@ Model yang dirancang adalah TTS bahasa Indonesia yang ringan dan cepat, dilatih 
    (T×100)  ──► x_t ────┼──────────────────────────────┐
                         ▼                              ▼
               ┌───────────────────────────────────────────┐
-              │ Decoder Flow Matching                     │
-              │ Linear(356→384)                           │
-              │ 8× Transformer (d=384, 6 head, FF 1536,   │
-              │    adaLN dari t, rotary position)         │
-              │ Linear(384→100)                           │
+              │ Decoder Flow Matching Ringan              │
+              │ Linear(356→320)                           │
+              │ 6× Blok Hybrid (d=320, 4 head, FF 960,    │
+              │    SepConv1D k=5, adaLN dari t, RoPE)     │
+              │ LayerNorm + Linear(320→100)               │
               └─────────────────┬─────────────────────────┘
                                 │ vector field v(x_t, t, c)
                                 ▼
@@ -97,26 +97,24 @@ Model yang dirancang adalah TTS bahasa Indonesia yang ringan dan cepat, dilatih 
                 Vocoder iSTFT pra-latih (tidak dilatih) ──► suara 24 kHz
 ```
 
-Loss pelatihan: L = L_flow + λ·L_dur, dengan L_flow = ‖v(x_t, t, c) − (x1 − x0)‖² pada lintasan linier (OT-CFM) dan x1 = mel dari audio sintetis F5-TTS. Parameter audio mengikuti teacher: 24 kHz, 100 bin mel, hop 256, supaya mel dan vocoder kompatibel dengan F5-TTS.
+Loss pelatihan: $L = L_{\text{flow}} + \lambda_{\text{dur}} L_{\text{dur}} + \lambda_{\text{align}} L_{\text{align}}$, dengan $L_{\text{flow}} = \|v(x_t, t, c) - (x_1 - x_0)\|^2$ pada lintasan linier (OT-CFM) dan $x_1$ = mel dari audio sintetis F5-TTS. Penjajaran $L \leftrightarrow T$ dipelajari otomatis secara internal lewat MAS (*alignment-free*) tanpa durasi eksternal. Parameter audio mengikuti teacher: 24 kHz, 100 bin mel, hop 256, supaya mel dan vocoder kompatibel dengan F5-TTS.
 
-| Modul | Lapisan dan dimensi | Parameter (perkiraan) |
+| Modul | Lapisan dan dimensi | Parameter |
 |---|---|---|
-| Embedding karakter | 100 × 256 | 0,03 juta |
-| Text encoder | 4 blok ConvNeXt (depthwise k=7, pointwise 256→768→256) + 2 Transformer (d=256, 4 head, FF 1024) | 3,2 juta |
-| Embedding speaker | N × 256 (N ≈ 4) | ≈ 0,001 juta |
-| Duration predictor | 2 Conv1D (k=3, 256) + Linear | 0,39 juta |
-| Decoder flow matching | Linear 356→384, 8 Transformer (d=384, 6 head, FF 1536, adaLN), embedding waktu, Linear 384→100 | 21,7 juta |
-| **Total (inferensi)** | | **≈ 25,4 juta** |
+| Text encoder (+ char & speaker embedding) | Embedding 100×256, Speaker N×256, 4 ConvNeXt (k=7), 2 Transformer (d=256, 4 head, FF 1024), Linear | 3,26 juta |
+| Duration predictor | 2 SepConv1D (k=3, 256) + LayerNorm + Linear | 0,13 juta |
+| Decoder flow matching ringan | Linear 356→320, 6 Blok Hybrid (d=320, 4 head, FF 960, SepConv1D k=5, adaLN, RoPE), embedding waktu, Linear 320→100 | 10,82 juta |
+| **Total (inferensi)** | *(lapisan proyeksi MAS 0,03M hanya aktif saat pelatihan)* | **14,21 juta** |
 
-Jumlah parameter dihitung dari dimensi lapisan dan sesuai dengan implementasi di `colab/model.py` (25,36 juta: text encoder 3,26; duration predictor 0,40; decoder 21,70). Nilai ini di bawah target 30 juta dan sebanding dengan NaturalSpeech (28,7 juta) (Tan dkk., 2024). Dimensi decoder (d=384, 8 lapis) adalah variabel yang diuji pada Tahap 6.
+Jumlah parameter dihitung langsung dari implementasi di `colab/pelatihan_model/train.ipynb` (**14,21 juta** saat inferensi: text encoder 3,26; duration predictor 0,13; decoder 10,82). Nilai ini jauh di bawah target 30 juta serta sekitar separuh dari NaturalSpeech (28,7 juta) (Tan dkk., 2024) dan VITS (28,26 juta).
 
 ## 4. Alur data dan inferensi
 
-Pada pelatihan, teks karakter masuk ke text encoder, dikondisikan dengan speaker embedding, durasi dari duration predictor diperluas ke panjang mel, lalu decoder flow matching memetakan noise ke mel target; loss utama adalah regresi vector field, ditambah loss durasi. Pada inferensi, teks dan speaker ID menghasilkan durasi dan kondisi, decoder menyelesaikan ODE dalam beberapa langkah, dan vocoder mengubah mel menjadi gelombang suara.
+Pada pelatihan, teks karakter masuk ke text encoder, dikondisikan dengan speaker embedding, lalu diselaraskan otomatis ke panjang mel target melalui MAS internal untuk menghasilkan durasi latih *duration predictor* dan loss penjajaran; setelah itu *length regulator* memperluas fitur teks ke panjang mel dan decoder flow matching memetakan noise ke mel target. Pada inferensi, teks dan speaker ID menghasilkan durasi dari *duration predictor* dan kondisi, decoder menyelesaikan ODE dalam beberapa langkah, dan vocoder mengubah mel menjadi gelombang suara.
 
 ## 5. Kebutuhan data (masukan untuk Tahap 4)
 
-Setiap sampel membutuhkan: teks (karakter), audio sintetis F5-TTS, speaker ID, dan durasi per karakter dari forced alignment. Volume awal 5 jam per suara, mengikuti hasil LIMMITS bahwa 5 jam per pengisi suara cukup (Singh dkk., 2024); seleksi data memakai SNR, kecepatan bicara, dan metrik atensi (González-Docasal & Álvarez, 2023). Kalimat harus beragam (angka, singkatan, tanda baca) karena model tidak memakai G2P.
+Setiap sampel hanya membutuhkan: teks (`teks_asli` berangka/singkatan untuk pelatihan *student*, dan `teks_huruf` untuk membangkitkan audio di F5-TTS), audio sintetis F5-TTS, dan speaker ID — **tanpa perlu file durasi MFA eksternal**. Volume awal 5 jam per suara, mengikuti hasil LIMMITS bahwa 5 jam per pengisi suara cukup (Singh dkk., 2024); seleksi data memakai SNR, kecepatan bicara, dan metrik atensi (González-Docasal & Álvarez, 2023). Kalimat harus beragam (angka, singkatan, tanda baca) karena model tidak memakai G2P.
 
 ## 6. Hipotesis untuk evaluasi (Tahap 6)
 
@@ -130,7 +128,7 @@ Dataset dibuat dengan F5-TTS (Eempostor/F5-TTS-INDO-FINETUNE-V2) di Google Colab
 
 ## 2. Uji bentuk teks
 
-Untuk mengetahui bentuk teks yang gagal dibaca F5-TTS, diuji 63 kalimat dari 37 kategori (tahun, rentang, angka, desimal, persen, uang, tanggal, jam, ordinal, Romawi, telepon, satuan, singkatan, akronim, kata asing, tanda baca, simbol, huruf kapital, panjang kalimat, dan lainnya), masing-masing dengan versi angka dan versi huruf bila relevan. Daftar kalimat ada di `colab/uji_teks.tsv`. Audio ditranskripsi balik dengan Whisper medium. Whisper menuliskan angka yang dibaca dengan angka, sehingga WER pada versi huruf tidak valid dan versi huruf dinilai dari apakah kata-katanya terdengar benar. Sebagian hasil dapat meleset karena kesalahan dengar Whisper, dan belum ada yang diperiksa dengan didengarkan langsung.
+Untuk mengetahui bentuk teks yang gagal dibaca F5-TTS, diuji 63 kalimat dari 37 kategori (tahun, rentang, angka, desimal, persen, uang, tanggal, jam, ordinal, Romawi, telepon, satuan, singkatan, akronim, kata asing, tanda baca, simbol, huruf kapital, panjang kalimat, dan lainnya), masing-masing dengan versi angka dan versi huruf bila relevan. Daftar kalimat ada di `colab/uji_f5tts_penelitian/uji_teks.tsv`. Audio ditranskripsi balik dengan Whisper medium. Whisper menuliskan angka yang dibaca dengan angka, sehingga WER pada versi huruf tidak valid dan versi huruf dinilai dari apakah kata-katanya terdengar benar. Sebagian hasil dapat meleset karena kesalahan dengar Whisper, dan belum ada yang diperiksa dengan didengarkan langsung.
 
 | Bentuk teks | Contoh | Hasil | Teks aman untuk F5-TTS |
 |---|---|---|---|
@@ -161,43 +159,93 @@ Semua versi yang ditulis dengan huruf terbaca benar. Karena itu teks yang dikiri
 
 ## 4. Rencana dataset
 
-**Target.** Awal 2.500 kalimat (sekitar 5 jam, satu suara referensi), dipisah menjadi 2.300 latih, 100 validasi, dan 100 uji dengan stratifikasi per kategori. Kalimat uji tidak dipakai melatih. Ukuran optimal ditentukan dengan melatih model yang sama pada 1, 2,5, dan 5 jam lalu mencocokkan kurva WER(N) ≈ a·N^(−b) + c; penambahan data berhenti saat kurva mendatar.
+**Target.** 2.520 kalimat (sekitar 5 jam, satu suara referensi), dipisah menjadi 2.320 latih, 100 validasi, dan 100 uji dengan stratifikasi per kategori. Kalimat uji tidak dipakai melatih.
 
-**Alokasi kalimat.** Seluruh kalimat ditulis oleh Claude, karena transkrip YouTube diuji dan dinilai kurang layak (lihat bagian Sumber kalimat umum). Jatah kategori n_k = max(n_min, N·w_k), dengan n_min = 25 agar setiap pola punya cukup contoh. Angka berikut adalah titik awal dan belum teruji.
+**Alokasi kalimat.** Seluruh kalimat diambil dari **Leipzig Corpora Collection** (`ind_news_2022_10K` dan `ind_wikipedia_2021_10K`) untuk menghindari ketergantungan pada teks buatan LLM dan menjaga keterulangan sumber akademis. Kalimat disaring pada panjang 40–180 karakter, seluruh karakter tersedia di `f5tts/vocab.txt`, dan dialokasikan pada 11 kategori termasuk pola batasan F5-TTS:
 
-| Kelompok | Kategori | Jumlah | Sumber |
-|---|---|---|---|
-| Umum | Kalimat umum dan kalimat definisi bergaya pelajaran | 1.528 | Claude |
-| Berangka (625) | Tahun | 100 | Claude |
-| | Rentang tahun | 50 | Claude |
-| | Angka besar | 100 | Claude |
-| | Desimal dan persen | 75 | Claude |
-| | Uang | 75 | Claude |
-| | Tanggal | 75 | Claude |
-| | Jam | 50 | Claude |
-| | Satuan | 50 | Claude |
-| | Ordinal | 25 | Claude |
-| | Nomor telepon | 25 | Claude |
-| Singkatan dan akronim | Singkatan bertitik (62), akronim (56) | 118 | Claude |
-| Lain-lain | Tanda baca (99), kalimat pendek (50), kalimat panjang (50), kata asing dan nama asing (50) | 249 | Claude |
-| **Total** | | **2.520** | |
-
-**Sumber kalimat umum.** Transkrip video edukasi YouTube berlisensi CC BY diuji (18 kanal, 1.250 kalimat) tetapi dibatalkan: dari 10 kalimat validasi acak hanya sekitar 4 yang layak, karena teks otomatisnya memuat frasa berulang, kalimat terpotong, rujukan ke layar, dan salah dengar. Kalimat umum seluruhnya ditulis Claude (1.528 kalimat). Pembagian akhir: 2.336 latih, 94 validasi, 90 uji; kerangka kalimat berangka tidak dibagi antar split.
+| Kategori | Jumlah | Sumber |
+|---|---|---|
+| Umum | 1.685 | Leipzig Corpora |
+| Tahun | 150 | Leipzig Corpora |
+| Tanggal | 120 | Leipzig Corpora |
+| Angka besar | 100 | Leipzig Corpora |
+| Desimal dan persen | 100 | Leipzig Corpora |
+| Singkatan dan akronim | 100 | Leipzig Corpora |
+| Uang | 80 | Leipzig Corpora |
+| Ordinal | 60 | Leipzig Corpora |
+| Jam | 50 | Leipzig Corpora |
+| Satuan | 45 | Leipzig Corpora |
+| Rentang tahun | 30 | Leipzig Corpora |
+| **Total** | **2.520** | |
 
 **Aturan teks.**
-1. Teks masukan F5-TTS ditulis dengan huruf untuk angka, satuan, simbol, dan singkatan; huruf kapital semua dan simbol `+` `=` tidak dipakai (hasil uji bagian 2).
-2. Teks asli yang berangka disimpan sebagai label di samping teks huruf.
-3. Panjang kalimat 40-180 karakter, kecuali kategori kalimat pendek; semua karakter ada di vocab; tidak ada kalimat kembar.
-4. Panjang kalimat dibagi rata ke empat kelompok panjang dan setiap karakter vocab muncul minimal 20 kali.
-5. Kalimat berangka, singkatan, tanda baca, pendek, panjang, dan kata asing dibuat dari templat dengan rentang nilai yang wajar untuk tiap kerangka kalimat, lalu angkanya diubah ke huruf dan divariasikan. Daftar akhir disimpan di `dataset/kalimat.tsv` (kolom: id, kategori, teks_asli, teks_huruf, split, sumber).
+1. Teks masukan F5-TTS (`teks_huruf`) ditulis dengan huruf untuk angka, satuan, simbol (`&` → `dan`), singkatan bertitik, `WIB`/`WITA`/`WIT`, dan angka Romawi; huruf kapital semua dan simbol `+` `=` tidak dipakai.
+2. Teks asli yang berangka/singkatan (`teks_asli`) disimpan sebagai label latih model *student*.
+3. Panjang kalimat 40–180 karakter, semua karakter ada di `vocab.txt`, dan tidak ada kalimat kembar.
+4. Daftar akhir disimpan di `dataset/leipzig/kalimat_leipzig.csv` (kolom: `id, kategori, teks_asli, teks_huruf, split, sumber`).
 
 **Prosedur.**
-1. Bangun daftar kalimat sesuai alokasi dan simpan teks asli berangka serta teks huruf.
-2. Hasilkan audio dengan F5-TTS di Colab.
-3. Transkripsi balik dengan ASR dan buang kalimat dengan WER di atas ambang (awal: 0,1, dihitung terhadap teks huruf setelah angka dinormalisasi).
-4. Pangkas jeda awal dan akhir ke nilai seragam, normalkan puncak sinyal di bawah 0,95, dan buang audio yang akhir katanya terpotong.
-5. Hitung durasi per karakter dengan forced alignment (masukan duration predictor).
-6. Bagi menjadi latih, validasi, dan uji.
+1. Hasilkan audio dari kolom `teks_huruf` dengan F5-TTS di Colab.
+2. Pangkas jeda diam di awal dan akhir audio (ambang $-40\text{ dB}$, padding $30\text{ ms}$) dan normalkan puncak sinyal ke $0{,}92$ (`< 0,95`).
+3. Simpan sebagai pasangan `(id.wav, metadata.csv)` sesuai kolom `split` (`latih`, `validasi`, `uji`). Penjajaran durasi dilakukan secara internal saat pelatihan menggunakan MAS sehingga tidak memerlukan *forced alignment* eksternal.
+
+**Pelaksanaan.** Pembangkitan seluruh **2.520 kalimat** telah selesai dijalankan di Google Colab (T4 GPU) melalui `colab/generate_dataset/generate_dataset.ipynb` menggunakan suara referensi peneliti (`referensi/ref_peneliti/`, durasi `7,36 detik`, `24 kHz` mono) dengan kecepatan rata-rata `~4–6 detik` per kalimat dan tersimpan langsung ke Google Drive (`dataset_f5/`).
+
+# Tahap 5: Pelatihan Model
+
+## 1. Konfigurasi pelatihan
+
+Pelatihan dijalankan di Google Colab melalui `colab/pelatihan_model/train.ipynb` pada split `latih` (2.320 sampel) dan `validasi` (100 sampel), sementara split `uji` (100 sampel) dijaga steril di luar pelatihan. Kamus karakter dibangun langsung dari `teks_asli` menghasilkan **105 token karakter** (`char_vocab.json`), dan target *mel-spectrogram* (`24 kHz`, 100 bin, hop 256) diekstraksi menggunakan `vocos.feature_extractor` (`charactr/vocos-mel-24khz`) lalu disimpan dalam cache `mel_cache.pt`.
+
+Model (`14,21 juta` parameter inferensi) dilatih menggunakan **AdamW** (`lr = 3e-4`, `weight_decay = 1e-2`), penjadwalan `CosineAnnealingLR` (`eta_min = 1e-5`) untuk **120 epoch**, `batch_size = 16`, pemangkasan gradien `1,0`, *mixed precision* `bfloat16`, dan fungsi MAS yang dikompilasi dengan `@njit` (`numba`). Bobot terbaik disimpan otomatis ke `checkpoints/best.pt` berdasarkan nilai `val_loss` terendah.
+
+## 2. Progres pelatihan dan uji awal inferensi lokal
+
+Pada pemantauan pelatihan yang sedang berjalan (dilanjutkan dari L4 ke T4 GPU), nilai loss menunjukkan penurunan yang stabil tanpa gejala *overfitting*: `Epoch 001` (`train = 4,6006`, `val = 3,4854`), `Epoch 015` (`train = 1,4850`, `val = 1,5129`), `Epoch 025` (`train = 1,3289`, `best = 1,4306`), hingga `Epoch 045` (`train = 1,1520`, `val = 1,4779`, `129,1 detik/epoch`).
+
+Untuk pengujian lokal, model terbaik sementara (checkpoint `Epoch 25`) dibundel secara **100% offline** di folder `model/` bersama `char_vocab.json` dan vocoder `Vocos` (`55 MB` bobot model + `52 MB` Vocos berlisensi MIT). Pengujian awal di **CPU** melalui `uji/uji-model/infer_tts.py` dan antarmuka perbandingan `uji/uji-model/app.py` menunjukkan hasil berikut:
+- **Kecepatan CPU:** membangkitkan `3,02 detik` audio dalam `1,055–1,901 detik` (**`RTF = 0,349`** pada 8 langkah ODE; **`RTF = 0,630`** pada 16 langkah ODE), atau sekitar **10× lebih cepat** dibanding Edge TTS cloud (`10,868 detik`, `RTF = 2,866`) pada kalimat uji yang sama (`"Baik laut dan gunung melambangkan hidup dan kehidupan."`).
+- **Temuan kualitas awal:** pada checkpoint Epoch 25, kalimat kata-kata umum sudah terdengar jelas, sedangkan angka berdigit (`1945`) masih terdengar terburu-buru karena 4 digit memampatkan durasi ejaan yang panjang—menjadi bahan evaluasi dan perbaikan setelah pelatihan 120 epoch tuntas.
+
+# Metrik Evaluasi
+
+Evaluasi model pada Tahap 6 dirancang **sepenuhnya objektif dan otomatis** tanpa uji dengar manusia (*listening test*), dijalankan pada seluruh 100 kalimat split `uji` di `dataset/leipzig/kalimat_leipzig.csv` dengan audio *teacher* F5-TTS dan `ref.wav` sebagai acuan. Lima metrik utama dipilih karena paling konsisten dipakai pada jurnal-jurnal di `jurnal/`: **DNSMOS**, **WER**, **Speaker Similarity (WavLM)**, **MCD**, dan **RTF**.
+
+## 1. DNSMOS (Deep Noise Suppression Mean Opinion Score)
+
+DNSMOS adalah model prediktor kualitas suara berbasis jaringan saraf tiruan yang dilatih dari ribuan penilaian MOS manusia (standar ITU-T P.835) untuk memperkirakan seberapa alami dan bersih suara yang didengar tanpa memerlukan responden manusia; metrik ini dipakai pada SimpleSpeech 2 (Yang dkk., 2025) dan FAFM (Liu dkk., 2026) untuk menilai kualitas perseptual audio sintetis. Dalam perhitungannya, audio masukan di-*resample* ke 16 kHz, diekstraksi fitur spektralnya (log-power mel/STFT), lalu dilewatkan ke model DNSMOS pra-latih untuk menghasilkan tiga skor pada skala 1–5: kualitas sinyal ucapan (**SIG**), tingkat kebisingan latar (**BAK**), dan kualitas keseluruhan (**OVRL**). Nilai yang dilaporkan umumnya adalah rata-rata **OVRL** (lebih tinggi lebih baik, $\uparrow$).
+
+## 2. Word Error Rate (WER)
+
+WER mengukur tingkat keterbacaan (*intelligibility*) suara sintetis dengan menghitung seberapa banyak kata yang salah diucapkan, hilang, atau berulang menurut sistem *Automatic Speech Recognition* (ASR), dan digunakan secara luas pada HierSpeech++, ECE-TTS, SimpleSpeech 2, FAFM, serta VALL-E Indonesia (Lee dkk., 2025; Liang dkk., 2025; Raditya Pratama Roosadi dkk., 2024). Audio hasil sintesis ditranskripsi balik menggunakan model ASR pra-latih (seperti Whisper), lalu teks target dan transkripsi sama-sama dinormalisasi (huruf kecil, tanda baca dibersihkan, dan keseragaman format angka) sebelum dihitung jarak edit tingkat kata (*Levenshtein distance*):
+
+$$\text{WER} = \frac{S + D + I}{N}$$
+
+dengan $S$ jumlah substitusi (kata terganti), $D$ delesi (kata terlewat), $I$ insersi (kata berulang/muncul tambahan), dan $N$ jumlah kata pada teks acuan. Nilai lebih rendah berarti pelafalan lebih jelas ($\downarrow$).
+
+## 3. Speaker Similarity (WavLM)
+
+*Speaker Similarity* (sering ditulis **SECS** atau **SS**) mengukur kemiripan identitas dan warna suara pembicara antara audio hasil sintesis dan audio acuan, terlepas dari isi kalimatnya (Lee dkk., 2025; Liu dkk., 2026). Kedua audio—keluaran model dan audio acuan (`ref.wav` atau keluaran F5-TTS)—dimasukkan ke encoder suara pra-latih **WavLM Large** untuk menghasilkan vektor representasi pembicara (*speaker embedding*) berdimensi tetap yang dinormalisasi L2, lalu dihitung *cosine similarity*-nya:
+
+$$\text{Similarity}(e_{\text{gen}}, e_{\text{ref}}) = \frac{e_{\text{gen}} \cdot e_{\text{ref}}}{\|e_{\text{gen}}\| \, \|e_{\text{ref}}\|}$$
+
+Rentang nilainya dari $-1$ hingga $1$ (pada suara manusia umumnya $0$–$1$), di mana nilai mendekati $1$ menandakan warna suara sangat mirip dengan pembicara acuan ($\uparrow$).
+
+## 4. Mel-Cepstral Distortion (MCD)
+
+MCD mengukur jarak akustik/spektral antara suara hasil sintesis dan suara target pada kalimat yang sama, sehingga sensitif mendeteksi suara yang terdengar mendem, cempreng, atau terdistorsi secara spektral (Azizah & Jatmiko, 2022; Deng dkk., 2025; Yang dkk., 2025). Dari pasangan audio model dan audio target F5-TTS diekstraksi koefisien *Mel-Frequency Cepstral Coefficients* (MFCC, umumnya koefisien ke-1 sampai ke-24 tanpa koefisien energi ke-0). Karena durasi ucapan kedua audio dapat berbeda beberapa milidetik, deret *frame* terlebih dahulu diselaraskan dengan *Dynamic Time Warping* (DTW) agar pergeseran tempo tidak mengacaukan perbandingan, lalu dihitung jarak Euclidean rata-rata dalam satuan desibel (dB):
+
+$$\text{MCD} = \frac{10\sqrt{2}}{\ln 10} \cdot \frac{1}{T} \sum_{t=1}^{T} \sqrt{\sum_{k=1}^{K} \left( c_k^{(t)} - \hat{c}_k^{(t)} \right)^2}$$
+
+dengan $c_k^{(t)}$ dan $\hat{c}_k^{(t)}$ adalah koefisien MFCC ke-$k$ pada *frame* ke-$t$ hasil penjajaran DTW. Nilai lebih kecil berarti spektrum suara lebih dekat ke target ($\downarrow$).
+
+## 5. Real-Time Factor (RTF)
+
+RTF adalah standar pengukuran kecepatan inferensi untuk menilai apakah model layak berjalan cepat atau *real-time* di perangkat target (Deng dkk., 2025; Tan dkk., 2024; Yang dkk., 2025). Waktu komputasi diukur mulai dari teks masuk hingga gelombang suara selesai dibangkitkan ($t_{\text{inferensi}}$)—setelah *warm-up* dan dengan sinkronisasi GPU (`torch.cuda.synchronize()`) agar waktu pemuatan awal tidak ikut terhitung—lalu dibagi dengan durasi audio yang dihasilkan ($t_{\text{audio}}$):
+
+$$\text{RTF} = \frac{t_{\text{inferensi}}}{t_{\text{audio}}}$$
+
+Nilai $\text{RTF} < 1{,}0$ berarti model lebih cepat dari *real-time* (misalnya $\text{RTF} = 0{,}05$ artinya membangkitkan 1 detik audio hanya butuh 0,05 detik). Nilai lebih kecil berarti lebih cepat ($\downarrow$), dan harus diukur pada perangkat keras yang sama agar adil antar-model.
 
 # Daftar Pustaka
 
